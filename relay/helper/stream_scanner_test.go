@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -172,6 +173,144 @@ func TestStreamScannerHandler_EmptyBody(t *testing.T) {
 	})
 
 	assert.False(t, called.Load(), "handler should not be called for empty body")
+}
+
+func TestStreamScannerHandler_CopiesKimiCacheWriteHeaders(t *testing.T) {
+	t.Parallel()
+
+	payload := `{"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}`
+	body := "data: " + payload + "\n\ndata: [DONE]\n\n"
+	tests := []struct {
+		name   string
+		header func(http.Header)
+		want   map[string][]string
+	}{
+		{
+			name: "both headers",
+			header: func(header http.Header) {
+				header.Add(kimiCacheWriteTokens1hHeader, "11")
+				header.Add(kimiCacheWriteTokens5mHeader, "22")
+			},
+			want: map[string][]string{
+				kimiCacheWriteTokens1hHeader: {"11"},
+				kimiCacheWriteTokens5mHeader: {"22"},
+			},
+		},
+		{
+			name: "one-hour header only",
+			header: func(header http.Header) {
+				header.Add(kimiCacheWriteTokens1hHeader, "11")
+			},
+			want: map[string][]string{
+				kimiCacheWriteTokens1hHeader: {"11"},
+				kimiCacheWriteTokens5mHeader: nil,
+			},
+		},
+		{
+			name: "five-minute header only",
+			header: func(header http.Header) {
+				header.Add(kimiCacheWriteTokens5mHeader, "22")
+			},
+			want: map[string][]string{
+				kimiCacheWriteTokens1hHeader: nil,
+				kimiCacheWriteTokens5mHeader: {"22"},
+			},
+		},
+		{
+			name: "empty values",
+			header: func(header http.Header) {
+				header.Add(kimiCacheWriteTokens1hHeader, "")
+				header.Add(kimiCacheWriteTokens5mHeader, "")
+			},
+			want: map[string][]string{
+				kimiCacheWriteTokens1hHeader: nil,
+				kimiCacheWriteTokens5mHeader: nil,
+			},
+		},
+		{
+			name: "duplicate values preserve order",
+			header: func(header http.Header) {
+				header.Add(kimiCacheWriteTokens1hHeader, "11")
+				header.Add(kimiCacheWriteTokens1hHeader, "12")
+				header.Add(kimiCacheWriteTokens5mHeader, "21")
+				header.Add(kimiCacheWriteTokens5mHeader, "22")
+			},
+			want: map[string][]string{
+				kimiCacheWriteTokens1hHeader: {"11", "12"},
+				kimiCacheWriteTokens5mHeader: {"21", "22"},
+			},
+		},
+		{
+			name: "mixed case",
+			header: func(header http.Header) {
+				header.Add(strings.ToUpper(kimiCacheWriteTokens1hHeader), "11")
+				header.Add(strings.ToUpper(kimiCacheWriteTokens5mHeader), "22")
+			},
+			want: map[string][]string{
+				kimiCacheWriteTokens1hHeader: {"11"},
+				kimiCacheWriteTokens5mHeader: {"22"},
+			},
+		},
+		{
+			name:   "missing headers",
+			header: func(http.Header) {},
+			want: map[string][]string{
+				kimiCacheWriteTokens1hHeader: nil,
+				kimiCacheWriteTokens5mHeader: nil,
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			resp := &http.Response{Body: io.NopCloser(strings.NewReader(body))}
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}}
+			info.DisablePing = true
+			resp.Header = make(http.Header)
+			test.header(resp.Header)
+
+			var received []string
+			StreamScannerHandler(c, resp, info, func(data string, _ *StreamResult) {
+				received = append(received, data)
+				require.NoError(t, StringData(c, data))
+			})
+
+			for name, want := range test.want {
+				assert.Equal(t, want, c.Writer.Header().Values(name), name)
+			}
+			assert.Equal(t, []string{payload}, received)
+			assert.Equal(t, "data: "+payload+"\n\n", recorder.Body.String())
+			assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.EndReason)
+		})
+	}
+}
+
+func TestStreamScannerHandler_DoesNotCopyUnlistedResponseHeaders(t *testing.T) {
+	t.Parallel()
+
+	c, resp, info := setupStreamTest(t, strings.NewReader("data: chunk\n\ndata: [DONE]\n\n"))
+	info.DisablePing = true
+	c.Writer.Header().Set("Access-Control-Allow-Origin", "https://local.example")
+	resp.Header = http.Header{
+		"Set-Cookie":                  {"session=upstream"},
+		"Access-Control-Allow-Origin": {"https://upstream.example"},
+		"Content-Length":              {"42"},
+		common.RequestIdKey:           {"upstream-request-id"},
+		"X-Upstream-Internal-Trace":   {"trace-id"},
+	}
+
+	StreamScannerHandler(c, resp, info, func(data string, _ *StreamResult) {
+		require.NoError(t, StringData(c, data))
+	})
+
+	assert.Empty(t, c.Writer.Header().Values("Set-Cookie"))
+	assert.Equal(t, []string{"https://local.example"}, c.Writer.Header().Values("Access-Control-Allow-Origin"))
+	assert.Empty(t, c.Writer.Header().Get("Content-Length"))
+	assert.Empty(t, c.Writer.Header().Get(common.RequestIdKey))
+	assert.Empty(t, c.Writer.Header().Get("X-Upstream-Internal-Trace"))
 }
 
 func TestStreamScannerHandler_1000Chunks(t *testing.T) {

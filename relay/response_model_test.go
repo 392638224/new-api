@@ -218,16 +218,25 @@ func TestResponseModelHandlersCaptureBeforeConversion(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			header := make(http.Header)
+			if tc.stream {
+				header.Add("msh-usage-cache-write-tokens-1h", "11")
+				header.Add("msh-usage-cache-write-tokens-5m", "22")
+			}
 			info := &relaycommon.RelayInfo{
 				OriginModelName: "requested", RelayFormat: tc.format, RelayMode: relayconstant.RelayModeChatCompletions,
 				IsStream: tc.stream, DisablePing: true, StartTime: time.Now(),
 				ChannelMeta:         &relaycommon.ChannelMeta{UpstreamModelName: "mapped"},
 				ThinkingContentInfo: relaycommon.ThinkingContentInfo{IsFirstThinkingContent: true},
 			}
-			usage, apiErr := tc.handler(c, info, &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.body))})
+			usage, apiErr := tc.handler(c, info, &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(tc.body))})
 			require.Nil(t, apiErr)
 			require.NotNil(t, usage)
 			assert.Equal(t, 5, usage.TotalTokens)
+			if tc.stream {
+				assert.Equal(t, []string{"11"}, c.Writer.Header().Values("msh-usage-cache-write-tokens-1h"))
+				assert.Equal(t, []string{"22"}, c.Writer.Header().Values("msh-usage-cache-write-tokens-5m"))
+			}
 			require.NotNil(t, info.ResponseModel)
 			assert.Equal(t, &relaycommon.ResponseModel{RequestedModel: "requested", UpstreamModel: "mapped", ReturnedModel: "returned"}, info.ResponseModel)
 			assert.True(t, info.ResponseModel.Mismatch())
